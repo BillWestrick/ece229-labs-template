@@ -1,0 +1,52 @@
+{
+  // Press Ctrl+Shift+B (Cmd+Shift+B on a Mac) to build the file you're editing.
+  // The flags match what the course uses everywhere else, so the warnings you
+  // see here are the warnings your instructor sees.
+  //
+  // These are plain "shell" tasks on purpose. The C/C++ extension's own play
+  // button is hidden (C_Cpp.debugShortcut in .devcontainer/devcontainer.json)
+  // because it writes a "cppbuild" task in here and makes it the default build.
+  // Debugging is F5, using .vscode/launch.json, which builds with the third
+  // task ("build for debugging": the same build, hidden from the task list).
+  //
+  // Both tasks run tools/build, which prints the gcc line it uses. A file that
+  // includes "canvas.h" gets the canvas kit and SDL2 added (tools/canvas-gcc),
+  // so a graphics program builds the same way, from any folder.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "build (gcc -Wall)",
+      "type": "shell",
+      "command": "bash",
+      "args": ["${workspaceFolder}/tools/build", "${relativeFile}"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$gcc"],
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "detail": "Compile the open .c file with the course's warning flags (graphics programs too)."
+    },
+    {
+      "label": "build and run",
+      "type": "shell",
+      "command": "bash",
+      "args": ["${workspaceFolder}/tools/build", "${relativeFile}", "run"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": "build",
+      "problemMatcher": ["$gcc"],
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "detail": "Compile the open .c file and run it from its own folder if it compiled."
+    },
+    {
+      "label": "build for debugging",
+      "type": "shell",
+      "command": "bash",
+      "args": ["${workspaceFolder}/tools/build", "${relativeFile}", "debug"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": "build",
+      "problemMatcher": ["$gcc"],
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "hide": true,
+      "detail": "What F5 runs first: the same build, for the debugger."
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  // Press F5 to debug the file you're editing. It is built with the course's flags
+  // plus -g, then started under gdb, stopped at the first line of main.
+  //
+  //   F10  step over a line        F11  step into a function
+  //   F5   run to the next breakpoint (click left of a line number to set one)
+  //
+  // Hover over a variable to see its value, or look in VARIABLES on the left.
+  // Your program's input and output are in the terminal panel at the bottom.
+  // Graphics programs (#include "canvas.h") debug the same way; their window
+  // is on the desktop tab.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug the open file",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${fileDirname}/${fileBasenameNoExtension}.exe",
+      "args": [],
+      "cwd": "${fileDirname}",
+      "stopAtEntry": true,
+      "externalConsole": false,
+      "MIMode": "gdb",
+      "miDebuggerPath": "/usr/bin/gdb",
+      "preLaunchTask": "build for debugging",
+      "setupCommands": [
+        { "description": "Readable structs and strings", "text": "-enable-pretty-printing", "ignoreFailures": true }
+      ]
+    }
+  ]
+}

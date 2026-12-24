@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# What Ctrl+Shift+B and F5 run (see .vscode/tasks.json). You can run it too:
+#
+#     tools/build lab01/hello.c         compile it into lab01/hello.exe
+#     tools/build lab01/hello.c run     ...and run it, from its own folder
+#     tools/build lab01/hello.c debug   compile it for F5 (the debugger runs it)
+#
+# It uses the course's warning flags and prints the gcc line before running it.
+# A program that includes "canvas.h" is built with canvas-gcc instead of gcc,
+# which adds the canvas kit and SDL2, so graphics programs build from any folder.
+#
+# If you have linked this Codespace to your course account (donna link), each
+# build tells your skill tree how it went: compiled or not, warnings or not,
+# crashed or not, and a few yes-or-no facts (a function that calls itself, a
+# Makefile, two source files, over 100 lines). Never your code or file names.
+# It happens in the background after the build and never slows it down.
+# Turn it off with:  donna reports off
+
+set -u
+
+if [ $# -lt 1 ] || [ ! -f "$1" ]; then
+  echo "usage: tools/build yourprogram.c [run|debug]" >&2
+  exit 2
+fi
+
+src=$1
+mode=${2:-}
+exe="${src%.c}.exe"
+flags=(-Wall -Wextra -std=gnu99 -g)
+here=$(dirname -- "$(readlink -f -- "$0")")
+
+# Tell the tree, in the background. Silent, and gone if anything is missing.
+report() {
+  [ "${DONNA_REPORTS:-on}" = off ] && return 0
+  [ -f "$HOME/.donna/no-reports" ] && return 0
+  [ -f "$here/donna" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  if command -v setsid >/dev/null 2>&1; then
+    ( setsid python3 "$here/donna" report "$src" "$@" </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+  else
+    ( nohup python3 "$here/donna" report "$src" "$@" </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+  fi
+  return 0
+}
+
+# gcc's messages still go to the terminal (the Problems panel reads them
+# there); a copy says whether there were any warnings.
+said=$(mktemp 2>/dev/null || echo "/tmp/donna-build.$$")
+if grep -Eq '^[[:space:]]*#[[:space:]]*include[[:space:]]*"canvas\.h"' "$src"; then
+  bash "$here/canvas-gcc" "${flags[@]}" "$src" -o "$exe" 2>"$said"
+  status=$?
+else
+  line=(gcc "${flags[@]}" "$src" -o "$exe" -lm)
+  echo "${line[*]}"
+  "${line[@]}" 2>"$said"
+  status=$?
+fi
+cat "$said" >&2
+clean=0
+[ "$status" -eq 0 ] && ! grep -q 'warning:' "$said" && clean=1
+rm -f "$said"
+
+if [ "$status" -ne 0 ]; then
+  report --compiled 0
+  exit "$status"
+fi
+
+case "$mode" in
+  run)
+    # Run it as a child rather than exec, so we see how it ended.
+    ( cd -- "$(dirname -- "$exe")" && "./$(basename -- "$exe")" )
+    code=$?
+    report --compiled 1 --clean "$clean" --ran 1 --status "$code"
+    exit "$code"
+    ;;
+  debug)
+    report --compiled 1 --clean "$clean" --debug 1
+    ;;
+  *)
+    report --compiled 1 --clean "$clean"
+    ;;
+esac

@@ -1,0 +1,1284 @@
+#!/usr/bin/env python3
+"""Donna — the ECE 229 course assistant, in your terminal.
+
+    donna "why does my loop print nothing?"
+    gcc -Wall lab03/main.c 2>&1 | donna      # explain what the compiler just said
+    donna compile lab03/main.c               # compile it and ask about the result
+    donna run lab03/main.c                   # run it on a few inputs and report back
+    donna play lab15/adventure.c             # let her play your game and tell you what she found
+    donna submit lab/task.c                  # send your program for a Galax-C task
+    donna link ABC123                        # connect this Codespace to your account
+    donna update                             # pull the latest Donna and course files
+    donna reports off                        # stop builds telling your Galax-C map
+
+Authentication is automatic inside a Codespace: we use the GitHub token that is
+already there. Nothing to install, no password to type.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import urllib.error
+import urllib.request
+
+# Donna writes UTF-8 (including the occasional emoji). Codespaces is UTF-8, but
+# a Windows console defaults to cp1252 and would crash on the first one.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
+API = os.environ.get("DONNA_API", "https://ece229.donna.zone/api/chat")
+VERSION = "0.1.12"
+
+# Where `donna update` looks. The two _BASE overrides exist so the update path
+# can be tested against a local server instead of the real repository.
+TEMPLATE = os.environ.get("DONNA_TEMPLATE", "BillWestrick/ece229-labs-template")
+RAW_BASE = os.environ.get(
+    "DONNA_RAW_BASE", f"https://raw.githubusercontent.com/{TEMPLATE}/main")
+API_BASE = os.environ.get(
+    "DONNA_API_BASE", f"https://api.github.com/repos/{TEMPLATE}/contents")
+CFLAGS = ["-Wall", "-Wextra", "-std=gnu99"]
+TIMEOUT = 90
+RUN_SECONDS = 5          # per test case; an endless loop must not hang the student
+MAX_OUTPUT = 8000        # characters of transcript kept per case
+MAX_CASES = 5
+PLAY_TURNS = 25          # commands Donna gets in one playthrough; see --turns
+PLAY_TURNS_MAX = 40
+PLAY_WAIT = 10           # seconds to wait for one command's answer before giving up
+PLAY_QUIET = 0.15        # silence that means "it has printed its prompt and is waiting"
+PLAY_TRANSCRIPT = 6000   # characters of the transcript sent back each turn
+
+# Colour only when we are actually talking to a terminal, so piping stays clean.
+TTY = sys.stdout.isatty()
+BOLD = "\033[1m" if TTY else ""
+DIM = "\033[2m" if TTY else ""
+CYAN = "\033[36m" if TTY else ""
+YELLOW = "\033[33m" if TTY else ""
+OFF = "\033[0m" if TTY else ""
+
+
+def die(message, hint=None):
+    print(f"{YELLOW}{message}{OFF}", file=sys.stderr)
+    if hint:
+        print(hint, file=sys.stderr)
+    sys.exit(1)
+
+
+def github_token():
+    """The token a Codespace already has. gh first: it is the student's own
+    identity, whereas GITHUB_TOKEN is the repo-scoped one."""
+    if shutil.which("gh"):
+        try:
+            out = subprocess.run(["gh", "auth", "token"], capture_output=True,
+                                 text=True, timeout=15)
+            if out.returncode == 0 and out.stdout.strip():
+                return out.stdout.strip()
+        except (subprocess.SubprocessError, OSError):
+            pass
+    for var in ("GITHUB_TOKEN", "GH_TOKEN"):
+        if os.environ.get(var):
+            return os.environ[var]
+    die("I couldn't find your GitHub sign-in.",
+        "Inside a Codespace this should be automatic. Try running:  gh auth login")
+
+
+def ask(message, workspace=None, mode=None, submit=None):
+    payload = {"message": message, "page": "codespaces"}
+    # `donna submit`: judged as the open skill-tree task, not as a question.
+    if submit:
+        payload["submit"] = True
+        if isinstance(submit, str):
+            payload["node"] = submit
+    if workspace:
+        payload["workspace"] = workspace
+    # Only `donna run` sets a mode. It swaps the closing instruction on the
+    # server: "testplan" answers with JSON, "testreport" writes the summary.
+    if mode:
+        payload["mode"] = mode
+    request = urllib.request.Request(
+        API,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "content-type": "application/json",
+            # Not Authorization: that header carries SigV4 meaning on the
+            # Lambda Function URL behind this endpoint.
+            "x-donna-token": github_token(),
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            return json.loads(response.read().decode("utf-8")).get("reply", "")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        try:
+            detail = json.loads(body).get("error", body)
+        except json.JSONDecodeError:
+            detail = body
+        if e.code == 401:
+            die("I don't know who you are yet.",
+                "Sign in at https://ece229.donna.zone, type 'link' in the chat\n"
+                "with me there, then run:  donna link YOURCODE")
+        die(f"Donna couldn't answer ({e.code}): {detail}")
+    except urllib.error.URLError as e:
+        die(f"I couldn't reach the course site: {e.reason}",
+            "Check your network connection and try again.")
+
+
+def render(text):
+    """Markdown to something readable in a terminal. Deliberately minimal --
+    fenced code indented, inline code and bold highlighted, everything else
+    wrapped to the window."""
+    width = min(shutil.get_terminal_size((80, 24)).columns, 100)
+    out = []
+    for i, chunk in enumerate(re.split(r"```[a-zA-Z]*\n?", text)):
+        if i % 2:                                     # inside a fence
+            for line in chunk.rstrip().split("\n"):
+                out.append(f"{DIM}  |{OFF} {CYAN}{line}{OFF}")
+            out.append("")
+            continue
+        for para in chunk.split("\n"):
+            if not para.strip():
+                out.append("")
+                continue
+            para = re.sub(r"\*\*([^*]+)\*\*", BOLD + r"\1" + OFF, para)
+            para = re.sub(r"`([^`]+)`", CYAN + r"\1" + OFF, para)
+            indent = "  " if para.lstrip().startswith(("-", "*", "•")) else ""
+            out.extend(textwrap.wrap(para, width=width, subsequent_indent=indent) or [""])
+    return "\n".join(out).strip("\n")
+
+
+def read_source(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError as e:
+        die(f"I couldn't read {path}: {e.strerror}")
+
+
+def canvas_args(path):
+    """A program that includes "canvas.h" has to be compiled with canvas.c and
+    linked with SDL2. Returns (before, after): flags to put before and after the
+    source file. Looks for the kit next to the file, then for a canvas/ folder
+    in that folder or any folder above it, where the course template keeps it,
+    so a graphics program in lab05/ finds the workspace's canvas/."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return [], []
+    if not re.search(r'^\s*#\s*include\s*"canvas\.h"', text, re.M):
+        return [], []
+    here = os.path.dirname(os.path.abspath(path))
+    candidates = [os.path.dirname(path) or "."]
+    while True:
+        candidates.append(os.path.relpath(os.path.join(here, "canvas")))
+        up = os.path.dirname(here)
+        if up == here:
+            break
+        here = up
+    folder = next((d for d in candidates
+                   if os.path.isfile(os.path.join(d, "canvas.c"))), None)
+    if folder is None:
+        return [], []           # gcc's "canvas.h: No such file" says what is wrong
+    before, after = [f"-I{folder}"], []
+    kit = os.path.join(folder, "canvas.c")
+    if os.path.abspath(kit) != os.path.abspath(path):
+        after.append(kit)
+    for flag, into in (("--cflags", before), ("--libs", after)):
+        try:
+            out = subprocess.run(["sdl2-config", flag], capture_output=True,
+                                 text=True, timeout=10)
+            if out.returncode == 0:
+                into.extend(out.stdout.split())
+        except (OSError, subprocess.SubprocessError):
+            pass                # no SDL2: gcc's "SDL2/SDL.h" error is the honest one
+    after.append("-lSDL2_image")    # PNG and JPG pictures
+    return before, after
+
+
+def gcc_command(path, binary):
+    """The class's gcc line for one file, plus the canvas kit when it is used."""
+    before, after = canvas_args(path)
+    return ["gcc", *CFLAGS, *before, path, "-o", binary, *after, "-lm"]
+
+
+def compile_and_ask(path, question=None):
+    """Compile the file the way the class does, then hand Donna the code and
+    whatever gcc said about it."""
+    if not os.path.exists(path):
+        die(f"There's no file called {path} here.",
+            "Check the name, or run 'ls' to see what's in this folder.")
+    source = read_source(path)
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = os.path.join(tmp, "prog")
+        result = subprocess.run(gcc_command(path, binary),
+                                capture_output=True, text=True, timeout=60)
+    diagnostics = result.stderr.strip()
+    ok = result.returncode == 0
+
+    if ok and not diagnostics and not question:
+        print(f"{BOLD}{path} compiles cleanly, no warnings.{OFF} Nothing for me to explain!")
+        print(f"{DIM}Ask me something specific with:  donna \"your question\"{OFF}")
+        return
+
+    if question:
+        message = question
+    elif ok:
+        message = "It compiles, but I get these warnings. What do they mean?"
+    else:
+        message = "Why won't this compile?"
+
+    workspace = {
+        "code": source[:8000],
+        "fileName": path,
+        "compileOk": ok,
+        "diagnostics": diagnostics[:4000],
+    }
+    print(render(ask(message, workspace)))
+
+
+def compile_program(path, workdir):
+    """Compile one .c file the way the class does. Returns (ok, diagnostics, binary)."""
+    binary = os.path.join(workdir, "prog")
+    result = subprocess.run(gcc_command(path, binary),
+                            capture_output=True, text=True, timeout=60)
+    return result.returncode == 0, result.stderr.strip(), binary
+
+
+def _tidy(raw):
+    """Bytes off a pty into something a person (and Donna) can read."""
+    text = raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    if len(text) > MAX_OUTPUT:
+        text = text[:MAX_OUTPUT] + "\n...(output cut off here)"
+    return text
+
+
+class Terminal:
+    """One of their programs, running on the far end of a *pseudo-terminal*.
+
+    The pty is the whole trick, and not an optimisation. With a pipe, libc turns
+    stdout fully buffered, so printf("Enter a number: ") with no newline sits in
+    a 4KB buffer instead of appearing before the read. The transcript would lose
+    every prompt, and a program that prompts then waits would look like it hung.
+    A pty makes the program behave exactly as it does for the student, and the
+    typed input is echoed in place, so the transcript reads like a real session.
+
+    `donna run` opens one of these, feeds it everything, and lets it finish.
+    `donna play` keeps it open and takes turns with it -- the one thing a
+    Codespace can do that the website cannot, because a Lambda cannot hold a
+    running process between two HTTP requests.
+    """
+
+    def __init__(self, binary):
+        import pty
+        self.master, slave = pty.openpty()
+        try:
+            self.proc = subprocess.Popen([binary], stdin=slave, stdout=slave,
+                                         stderr=slave, close_fds=True,
+                                         start_new_session=True)
+        except OSError as e:
+            os.close(self.master)
+            os.close(slave)
+            die(f"I couldn't start {binary}: {e.strerror}")
+        os.close(slave)
+
+    def pump(self, seconds, feed=(), stop_when_quiet=False, echo=None):
+        """Collect output for up to `seconds`, typing each line of `feed` only
+        once the program has gone quiet -- i.e. once it has printed its prompt
+        and is blocked on the read. Writing the whole lot up front works, but
+        the terminal echoes it before the prompt appears and the transcript
+        comes out backwards: "5" then "Enter a number:".
+
+        `echo` is the line just typed, and it is the difference between a
+        program waiting at a prompt and a program stuck in a loop: the terminal
+        driver echoes what we type whether or not anyone is reading it, so
+        silence that contains nothing but the echo is not an answer. Pass it and
+        quiet only counts once the program itself has said something.
+
+        Returns (bytes, why) where why is "exited", "quiet" (it is waiting for
+        input and stop_when_quiet was set), "timeout", or "flood".
+        """
+        import errno
+        import select
+
+        pending = list(feed)
+        chunks, size, why = [], 0, "exited"
+        deadline = time.monotonic() + seconds
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                why = "timeout"
+                break
+            try:
+                ready, _, _ = select.select([self.master], [], [], min(PLAY_QUIET, left))
+            except (OSError, ValueError):
+                break
+            if ready:
+                try:
+                    data = os.read(self.master, 4096)
+                except OSError as e:
+                    if e.errno != errno.EIO:           # EIO just means it exited
+                        pass
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+                size += len(data)
+                if size > MAX_OUTPUT * 2:
+                    why = "flood"                      # a runaway, not a clean run
+                    break
+            elif pending:                              # quiet: it wants input
+                try:
+                    os.write(self.master, (pending.pop(0) + "\n").encode("utf-8"))
+                except OSError:
+                    break
+            elif self.proc.poll() is not None:
+                break
+            elif stop_when_quiet and self._answered(chunks, echo):
+                why = "quiet"
+                break
+        return b"".join(chunks), why
+
+    @staticmethod
+    def _answered(chunks, echo):
+        """Has the program itself printed anything, as opposed to the terminal
+        echoing what we typed at it?"""
+        if echo is None:
+            return True
+        seen = b"".join(chunks).decode("utf-8", "replace")
+        return bool(seen.replace(echo, "", 1).strip())
+
+    def send(self, line):
+        try:
+            os.write(self.master, (line + "\n").encode("utf-8"))
+            return True
+        except OSError:
+            return False
+
+    def close(self, kill=False):
+        """Stop it if it is still going, and return its exit status."""
+        import signal
+        if kill or self.proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            os.close(self.master)
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        return self.proc.returncode
+
+
+def signal_name(code):
+    """A negative return code is Python's way of saying a signal killed it."""
+    if isinstance(code, int) and code < 0:
+        import signal
+        try:
+            return signal.Signals(-code).name
+        except ValueError:
+            return f"signal {-code}"
+    return None
+
+
+def run_once(binary, stdin_text, seconds=RUN_SECONDS):
+    """Run the program once with stdin_text typed at it, and report what happened."""
+    if not hasattr(os, "fork"):                       # Windows: no pty available
+        try:
+            done = subprocess.run([binary], input=stdin_text, capture_output=True,
+                                  text=True, timeout=seconds)
+            return {"output": (done.stdout + done.stderr)[:MAX_OUTPUT],
+                    "exitCode": done.returncode, "timedOut": False,
+                    "signal": signal_name(done.returncode)}
+        except subprocess.TimeoutExpired:
+            return {"output": "", "exitCode": None, "timedOut": True}
+
+    pending = [line for line in (stdin_text or "").split("\n")]
+    while pending and pending[-1] == "":
+        pending.pop()
+
+    term = Terminal(binary)
+    raw, why = term.pump(seconds, feed=pending)
+    stopped = why in ("timeout", "flood")
+    code = term.close(kill=stopped)
+    return {"output": _tidy(raw),
+            "exitCode": None if stopped else code,
+            "timedOut": stopped,
+            "flooded": why == "flood",
+            "signal": None if stopped else signal_name(code)}
+
+
+def parse_cases(reply):
+    """Pull the test cases out of Donna's JSON. Returns None if she didn't send any."""
+    match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", reply, re.S) or \
+        re.search(r"(\{.*\})", reply, re.S)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(1))
+    except (json.JSONDecodeError, ValueError):
+        return None
+    cases = []
+    for case in (data.get("cases") or data.get("inputs") or [])[:MAX_CASES]:
+        if isinstance(case, str):
+            cases.append({"label": "input", "stdin": case})
+            continue
+        if not isinstance(case, dict):
+            continue
+        stdin = case.get("stdin", case.get("input", ""))
+        if isinstance(stdin, list):
+            stdin = "\n".join(str(line) for line in stdin)
+        cases.append({"label": str(case.get("label") or "run")[:120],
+                      "stdin": str(stdin)})
+    return cases or None
+
+
+def show_transcript(case, result):
+    """Print what happened, so the student sees the run and not just the verdict."""
+    print(f"\n{BOLD}{case['label']}{OFF}")
+    body = result["output"].strip()
+    for line in (body.split("\n") if body else ["(no output)"])[:15]:
+        print(f"{DIM}  |{OFF} {line}")
+    if result.get("flooded"):
+        print(f"{YELLOW}  printing without stopping - killed{OFF}")
+    elif result["timedOut"]:
+        print(f"{YELLOW}  still running after {RUN_SECONDS}s - killed{OFF}")
+    elif result.get("signal"):
+        meaning = {"SIGSEGV": " (segmentation fault)", "SIGFPE": " (division by zero)",
+                   "SIGABRT": " (abort)"}.get(result["signal"], "")
+        print(f"{YELLOW}  crashed: {result['signal']}{meaning}{OFF}")
+    elif result["exitCode"]:
+        print(f"{DIM}  exit status {result['exitCode']}{OFF}")
+
+
+def run_and_test(path, typed=None, question=None):
+    """Compile it, run it on a handful of inputs, and hand Donna the transcripts."""
+    if not os.path.exists(path):
+        die(f"There's no file called {path} here.",
+            "Check the name, or run 'ls' to see what's in this folder.")
+
+    source = read_source(path) if path.endswith(".c") else ""
+    with tempfile.TemporaryDirectory() as tmp:
+        if path.endswith(".c"):
+            ok, diagnostics, binary = compile_program(path, tmp)
+            if not ok:
+                report_in_background(path, "--compiled", "0")
+                # Nothing to run, but the compiler error is the better question.
+                print(f"{YELLOW}It doesn't compile yet, so there's nothing to run.{OFF}\n")
+                print(render(ask("Why won't this compile?", {
+                    "code": source[:8000], "fileName": path,
+                    "compileOk": False, "diagnostics": diagnostics[:4000],
+                })))
+                return
+        else:
+            binary, diagnostics = os.path.abspath(path), ""
+            if not os.access(binary, os.X_OK):
+                die(f"{path} isn't a program I can run.",
+                    "Give me the .c file instead:  donna run lab01/hello.c")
+
+        if typed:
+            cases = [{"label": "the input you gave me", "stdin": "\n".join(typed)}]
+        else:
+            print(f"{DIM}Reading your program and working out what to try...{OFF}")
+            plan = ask("Propose test cases for this program.", {
+                "code": source[:8000], "fileName": path, "compileOk": True,
+                "diagnostics": diagnostics[:4000],
+            }, mode="testplan")
+            cases = parse_cases(plan) or [{"label": "a plain run", "stdin": ""}]
+
+        runs = []
+        for case in cases:
+            result = run_once(binary, case["stdin"])
+            show_transcript(case, result)
+            runs.append({**case, **result})
+
+        # Tell the tree how the runs went: a crash in any case counts.
+        if path.endswith(".c"):
+            crash = next((r for r in runs if r.get("signal") in CRASH_SIGNALS.values()), None)
+            status = (-next(k for k, v in CRASH_SIGNALS.items() if v == crash["signal"]) if crash
+                      else 0 if all(r.get("exitCode") == 0 for r in runs) else 1)
+            report_in_background(path, "--compiled", "1", "--clean", "0" if diagnostics else "1",
+                                 "--ran", "1", "--status", str(status))
+
+    print(f"\n{DIM}Asking Donna what she makes of that...{OFF}\n")
+    print(render(ask(question or "Can you try my program and tell me what you think?", {
+        "code": source[:8000], "fileName": path, "compileOk": True,
+        "diagnostics": diagnostics[:4000], "runs": runs,
+    }, mode="testreport")))
+
+
+# ---------------------------------------------------------------------------
+# donna play -- she takes turns with a program that stays alive between them.
+# ---------------------------------------------------------------------------
+
+PLAY_ECHO_LINES = 30     # of one answer; a runaway printer gets cut off here
+
+
+def echo_game(text, blank="(it printed nothing)"):
+    """Show game output the way `donna run` shows a transcript: in a gutter, so
+    it is always clear which lines came from the program and which from Donna."""
+    body = text.strip()
+    lines = body.split("\n") if body else [blank]
+    for line in lines[:PLAY_ECHO_LINES]:
+        print(f"{DIM}  |{OFF} {line}")
+    if len(lines) > PLAY_ECHO_LINES:
+        print(f"{DIM}  | ...and {len(lines) - PLAY_ECHO_LINES} more lines{OFF}")
+
+
+def split_command(reply):
+    """Pull the command off the end of Donna's turn. She writes a sentence or
+    two and then the line she wants typed, exactly as it looks at the prompt:
+
+        I still have not found a way into the cellar.
+        > go down
+
+    Returns (command, commentary); command is None if she did not give one.
+    """
+    lines = (reply or "").rstrip().split("\n")
+    for i in range(len(lines) - 1, -1, -1):
+        match = re.match(r"\s*(?:>+|COMMAND:)\s*(\S.*)$", lines[i])
+        if not match:
+            continue
+        command = match.group(1).strip().strip("`*_ ").strip()
+        if not command:
+            continue
+        return command[:120], "\n".join(lines[:i]).strip()
+    return None, (reply or "").strip()
+
+
+def play(path, turns=PLAY_TURNS, step=False, question=None):
+    """Compile their game, keep it running, and let Donna play it.
+
+    Every other thing Donna does is one shot: a question, an answer, done. This
+    one is a conversation with a live process, which is why it only exists here.
+    She is deliberately not shown the source -- she is a player, and a player
+    who has read the map cannot tell you the map is wrong.
+    """
+    if not hasattr(os, "fork"):
+        die("I can only play a game where I can open a terminal for it, and that "
+            "means a Codespace or Linux.",
+            "Everything else works here; it is the game loop that needs a pty.")
+    if not os.path.exists(path):
+        die(f"There's no file called {path} here.",
+            "Check the name, or run 'ls' to see what's in this folder.")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        if path.endswith(".c"):
+            source = read_source(path)
+            ok, diagnostics, binary = compile_program(path, tmp)
+            if not ok:
+                print(f"{YELLOW}It doesn't compile yet, so there's nothing to play.{OFF}\n")
+                print(render(ask("Why won't this compile?", {
+                    "code": source[:8000], "fileName": path,
+                    "compileOk": False, "diagnostics": diagnostics[:4000],
+                })))
+                return
+            if diagnostics:
+                print(f"{YELLOW}It compiles, with warnings. Ask me about those separately "
+                      f"-- run 'donna compile {path}'.{OFF}\n")
+        else:
+            binary = os.path.abspath(path)
+            if not os.access(binary, os.X_OK):
+                die(f"{path} isn't a program I can run.",
+                    "Give me the .c file instead:  donna play lab15/adventure.c")
+
+        print(f"{DIM}Playing your game. Up to {turns} commands, one at a time -- "
+              f"Ctrl+C stops me whenever you have seen enough.{OFF}\n")
+        term = Terminal(binary)
+        transcript, commands, ending = [], [], None
+
+        raw, why = term.pump(PLAY_WAIT, stop_when_quiet=True)
+        opening = _tidy(raw)
+        transcript.append(opening)
+        echo_game(opening, blank="(it printed nothing before asking for a command)")
+
+        try:
+            for turn in range(1, turns + 1):
+                if why == "exited":
+                    ending = "exited"
+                    break
+                last = turn == turns
+                prompt = (f"Turn {turn} of {turns} -- your last one. Type quit."
+                          if last else f"Turn {turn} of {turns}. What do you type next?")
+                reply = ask(prompt, {
+                    "fileName": path,
+                    "game": {
+                        "transcript": "".join(transcript)[-PLAY_TRANSCRIPT:],
+                        "commands": commands,
+                        "exited": why == "exited",
+                    },
+                }, mode="playgame")
+                command, said = split_command(reply)
+                if said:
+                    print()
+                    print(render(said))
+                if not command:
+                    ending = "nocommand"
+                    break
+
+                if step:
+                    try:
+                        typed = input(f"{DIM}[enter to send '{command}', "
+                                      f"or type your own] {OFF}").strip()
+                    except EOFError:
+                        typed = ""
+                        print()
+                    if typed:
+                        command = typed[:120]
+
+                commands.append(command)
+                if not term.send(command):
+                    ending = "exited"
+                    break
+                raw, why = term.pump(PLAY_WAIT, stop_when_quiet=True, echo=command)
+                chunk = _tidy(raw)
+                transcript.append(chunk)
+                # The pty echoes what was typed, so the command appears in the
+                # game's own output where it belongs, instead of twice.
+                echo_game(chunk, blank=f"(nothing came back from '{command}')")
+                if why == "timeout":
+                    print(f"{YELLOW}  it stopped answering after that - killed{OFF}")
+                    ending = "stuck"
+                    break
+                if why == "flood":
+                    print(f"{YELLOW}  it started printing and wouldn't stop - killed{OFF}")
+                    ending = "flood"
+                    break
+            else:
+                ending = "turns"
+        except KeyboardInterrupt:
+            ending = "stopped"
+            print(f"\n{DIM}Stopping there.{OFF}")
+
+        if ending is None:
+            ending = "exited" if why == "exited" else "turns"
+        killed = ending in ("stuck", "flood", "stopped")
+        code = term.close(kill=killed)
+
+    print(f"\n{DIM}Asking Donna what she made of that...{OFF}\n")
+    print(render(ask(question or "What did you find?", {
+        "fileName": path,
+        "game": {
+            "transcript": "".join(transcript)[-PLAY_TRANSCRIPT * 2:],
+            "commands": commands,
+            "ending": ending,
+            # Only its own exit status is worth reporting: the -9 from a program
+            # we killed ourselves says nothing about their program.
+            "exitCode": None if killed else code,
+        },
+    }, mode="playreport")))
+
+
+def fetch(url, token=None, binary=False):
+    """GET a URL, returning bytes or text. Returns None rather than dying: a
+    failed update should leave the student exactly where they were."""
+    headers = {"user-agent": f"donna-cli/{VERSION}"}
+    if token:
+        headers["authorization"] = f"Bearer {token}"
+    try:
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = response.read()
+        return data if binary else data.decode("utf-8")
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError):
+        return None
+
+
+def install_cli(new_text):
+    """Write the new script everywhere this one lives. Returns where it landed."""
+    written = []
+
+    # The copy in the repo is the one that survives a container rebuild, because
+    # setup.sh installs FROM it. Updating only the installed binary would look
+    # like it worked and quietly revert.
+    if os.path.isfile("tools/donna"):
+        try:
+            with open("tools/donna", "w", encoding="utf-8", newline="\n") as f:
+                f.write(new_text)
+            os.chmod("tools/donna", 0o755)
+            written.append("tools/donna")
+        except OSError:
+            pass
+
+    target = shutil.which("donna") or os.path.abspath(sys.argv[0])
+    try:
+        with open(target, "w", encoding="utf-8", newline="\n") as f:
+            f.write(new_text)
+        os.chmod(target, 0o755)
+        written.append(target)
+    except OSError:
+        # Not ours to write (usually /usr/local/bin). Same ladder setup.sh uses.
+        done = False
+        if shutil.which("sudo") and os.path.isfile("tools/donna"):
+            result = subprocess.run(["sudo", "-n", "install", "-m", "0755",
+                                     "tools/donna", target],
+                                    capture_output=True, text=True)
+            done = result.returncode == 0
+        if done:
+            written.append(target)
+        else:
+            fallback = os.path.expanduser("~/.local/bin/donna")
+            os.makedirs(os.path.dirname(fallback), exist_ok=True)
+            with open(fallback, "w", encoding="utf-8", newline="\n") as f:
+                f.write(new_text)
+            os.chmod(fallback, 0o755)
+            written.append(fallback)
+
+    # tools/donna and the installed binary are the same file when donna is run
+    # straight out of the repo; listing it twice looks like a bug.
+    seen, unique = set(), []
+    for item in written:
+        key = os.path.realpath(item)
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
+
+
+def installed_panel_version():
+    """What the editor says is installed, or None if it can't tell us."""
+    if not shutil.which("code"):
+        return None
+    try:
+        out = subprocess.run(["code", "--list-extensions", "--show-versions"],
+                             capture_output=True, text=True, timeout=30)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    for line in out.stdout.splitlines():
+        if line.lower().startswith("pfw-ece229.donna-ece229@"):
+            return line.split("@", 1)[1].strip()
+    return None
+
+
+def version_key(version):
+    """"0.1.10" -> (0, 1, 10), so 0.1.10 comes after 0.1.9. Sorting the names as
+    text would put it first. Anything that isn't a number counts as 0."""
+    return tuple(int(part) if part.isdigit() else 0 for part in version.split("."))
+
+
+def update_panel(token):
+    """Install the newest .vsix the template carries, if it is newer than ours."""
+    listing = fetch(f"{API_BASE}/tools", token)
+    if not listing:
+        return "I couldn't check the panel version (GitHub didn't answer)."
+    try:
+        names = [item["name"] for item in json.loads(listing)
+                 if item.get("name", "").endswith(".vsix")]
+    except (json.JSONDecodeError, TypeError, KeyError):
+        return "I couldn't read the list of files in the template."
+    if not names:
+        return "The template has no panel to install."
+
+    newest = max(names, key=lambda name: version_key(name[len("donna-ece229-"):-len(".vsix")]))
+    want = newest[len("donna-ece229-"):-len(".vsix")]
+    have = installed_panel_version()
+    if have and version_key(have) >= version_key(want):
+        return f"Panel already at {have}."
+    if not shutil.which("code"):
+        return "The editor's 'code' command isn't here, so I left the panel alone."
+
+    blob = fetch(f"{RAW_BASE}/tools/{newest}", binary=True)
+    if not blob:
+        return "I couldn't download the panel."
+    target = os.path.join("tools" if os.path.isdir("tools") else ".", newest)
+    try:
+        with open(target, "wb") as f:
+            f.write(blob)
+    except OSError as e:
+        return f"I couldn't save the panel: {e.strerror}"
+
+    result = subprocess.run(["code", "--install-extension", target, "--force"],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        return "The panel didn't install; the terminal command is updated either way."
+
+    # An older .vsix left lying around is confusing and would be reinstalled by
+    # attach.sh, which picks the last file it finds.
+    for name in os.listdir(os.path.dirname(target) or "."):
+        if name.endswith(".vsix") and name != newest:
+            try:
+                os.remove(os.path.join(os.path.dirname(target) or ".", name))
+            except OSError:
+                pass
+    return f"Panel updated to {want} - reload the window to see it (Ctrl+Shift+P, 'Reload Window')."
+
+
+# Files the course looks after and students aren't meant to edit. `donna update`
+# replaces them when the template has a newer copy, saving the student's copy as
+# <name>.old first if it was different, so a fix to canvas.c in March reaches
+# everyone without copying files by hand.
+COURSE_FILES = ["canvas/canvas.c", "canvas/canvas.h", "canvas/Makefile",
+                "tools/build", "tools/canvas-gcc"]
+# Starting points students may well change (the demo, the game). Added if they
+# are missing, never replaced.
+STARTER_FILES = ["canvas/example.c", "canvas/asteroids.c"]
+# Editor setup. Students rarely change these, but the C/C++ extension sometimes
+# rewrites tasks.json, and the two cases look the same from here. So by default
+# just say when they differ; `donna update --vscode` replaces them.
+VSCODE_FILES = [".vscode/tasks.json", ".vscode/launch.json"]
+
+
+def workspace_root():
+    """The top of the student's repository, wherever they ran donna from: the
+    nearest folder above with .devcontainer/devcontainer.json, else the current
+    folder."""
+    here = os.path.abspath(os.getcwd())
+    while True:
+        if os.path.isfile(os.path.join(here, ".devcontainer", "devcontainer.json")):
+            return here
+        up = os.path.dirname(here)
+        if up == here:
+            return os.getcwd()
+        here = up
+
+
+def read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def write_text(path, text, executable=False):
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    if executable:
+        os.chmod(path, 0o755)
+
+
+def same_text(a, b):
+    """Equal apart from line endings and trailing whitespace at the very end."""
+    return a.replace("\r\n", "\n").rstrip() == b.replace("\r\n", "\n").rstrip()
+
+
+def update_course_files(replace_vscode=False):
+    """Bring the course's own files up to date. Returns lines to print."""
+    lines, failed = [], []
+
+    def refresh(path, always_replace):
+        new = fetch(f"{RAW_BASE}/{path}")
+        if new is None:
+            failed.append(path)
+            return
+        old = read_text(path)
+        if old is not None and same_text(old, new):
+            return
+        if old is not None and not always_replace:
+            return
+        try:
+            if old is not None:
+                write_text(path + ".old", old)
+            write_text(path, new, executable=path.startswith("tools/"))
+        except OSError as e:
+            lines.append(f"  couldn't write {path}: {e.strerror}")
+            return
+        if old is None:
+            lines.append(f"  added    {path}")
+        else:
+            lines.append(f"  updated  {path}  (your copy is in {path}.old)")
+
+    for path in COURSE_FILES:
+        refresh(path, True)
+    for path in STARTER_FILES:
+        refresh(path, False)
+
+    for path in VSCODE_FILES:
+        if replace_vscode:
+            refresh(path, True)
+            continue
+        old = read_text(path)
+        new = fetch(f"{RAW_BASE}/{path}")
+        if new is None:
+            failed.append(path)
+        elif old is None or not same_text(old, new):
+            lines.append(f"  {path} is different from the course's. If Ctrl+Shift+B, F5 or the")
+            lines.append("    Run button misbehave, run  donna update --vscode  to put it back.")
+
+    if failed:
+        lines.append(f"  couldn't download: {', '.join(failed)} (try again in a minute)")
+    if any(line.startswith("  added    canvas/") for line in lines) and not shutil.which("sdl2-config"):
+        lines.append("  Graphics programs also need SDL2, which this Codespace doesn't have:")
+        lines.append("    sudo apt-get update && sudo apt-get install -y libsdl2-dev libsdl2-image-dev")
+    return lines
+
+
+def update(replace_vscode=False):
+    """Pull the current CLI, panel and course files out of the course template."""
+    os.chdir(workspace_root())
+    print(f"{DIM}Checking {TEMPLATE} for a newer Donna...{OFF}")
+    new_text = fetch(f"{RAW_BASE}/tools/donna")
+    if not new_text or "donna" not in new_text[:400].lower():
+        die("I couldn't download the update.",
+            "Check your network and try again in a minute.")
+
+    current = ""
+    try:
+        with open(os.path.abspath(sys.argv[0]), "r", encoding="utf-8") as f:
+            current = f.read()
+    except OSError:
+        pass
+
+    if current.strip() == new_text.strip():
+        print(f"{BOLD}Already up to date{OFF} (version {VERSION}).")
+    else:
+        where = install_cli(new_text)
+        match = re.search(r'^VERSION = "([^"]+)"', new_text, re.M)
+        version = match.group(1) if match else "the latest version"
+        print(f"{BOLD}Updated to {version}.{OFF} Wrote: {', '.join(where)}")
+        if "tools/donna" in where:
+            print(f"{DIM}Commit tools/donna so it survives a container rebuild.{OFF}")
+
+    print(update_panel(github_token()))
+
+    changes = update_course_files(replace_vscode)
+    if changes:
+        print(f"{BOLD}Course files:{OFF}")
+        print("\n".join(changes))
+    else:
+        print("Course files already up to date.")
+
+
+# ---------------------------------------------------------------------------
+# Build reports: what tools/build (Ctrl+Shift+B, F5, Run) tells the skill tree.
+#
+# Outcomes only: compiled or not, warnings or not, how a run ended, whether it
+# was a debug build, and four yes-or-no facts worked out here from the source.
+# The code and the file names never leave the Codespace. Silent and quick by
+# design: nothing printed, a short timeout, and any failure is just dropped.
+# ---------------------------------------------------------------------------
+
+REPORT_OFF = os.path.join(os.path.expanduser("~"), ".donna", "no-reports")
+REPORT_TIMEOUT = 8
+CRASH_SIGNALS = {4: "SIGILL", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 11: "SIGSEGV"}
+_FUNC_DEF = re.compile(
+    r"^[ \t]*(?:static\s+)?(?:unsigned\s+|signed\s+|const\s+)?(?:int|void|char|float|double|long|short|bool|"
+    r"size_t|FILE|struct\s+\w+|\w+_t)\s*\**\s*(\w+)\s*\(([^;{)]*)\)\s*\{", re.M)
+
+
+def reports_on():
+    return os.environ.get("DONNA_REPORTS", "on") != "off" and not os.path.exists(REPORT_OFF)
+
+
+def _strip_c(src):
+    """Comments and string literals blanked, so a comment about recursion proves nothing."""
+    src = re.sub(r"/\*.*?\*/", lambda m: re.sub(r"[^\n]", " ", m.group(0)), src, flags=re.S)
+    src = re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), src)
+    return re.sub(r'"(?:\\.|[^"\\\n])*"', '""', src)
+
+
+def _calls_itself(text):
+    for m in _FUNC_DEF.finditer(text):
+        name = m.group(1)
+        if name == "main":
+            continue
+        depth, i = 0, m.end() - 1
+        while i < len(text):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        if re.search(rf"\b{re.escape(name)}\s*\(", text[m.end():i]):
+            return True
+    return False
+
+
+def code_shape(path):
+    """Four yes-or-no facts about the program, worked out here. Only these leave."""
+    shape = {"recursion": False, "multiFile": False, "make": False, "long": False}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+    except OSError:
+        return shape
+    if os.path.basename(path) == "canvas.c":          # the course's kit, not theirs
+        return shape
+    text = _strip_c(raw)
+    shape["recursion"] = _calls_itself(text)
+    shape["long"] = len(raw.split("\n")) >= 100
+    folder = os.path.dirname(os.path.abspath(path))
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        names = []
+    own_c = [n for n in names if n.endswith(".c") and n != "canvas.c"]
+    own_header = re.search(r'^\s*#\s*include\s*"(?!canvas\.h")[^"]+\.h"', raw, re.M)
+    shape["multiFile"] = bool(own_header) and len(own_c) >= 2
+    kit_makefile = read_text(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                          "canvas", "Makefile"))
+    for n in ("Makefile", "makefile"):
+        mine = read_text(os.path.join(folder, n))
+        if mine is not None and not (kit_makefile is not None and same_text(mine, kit_makefile)):
+            shape["make"] = True
+    return shape
+
+
+def send_report(path, compiled, clean=False, ran=False, status=None, debug=False):
+    """One build, to the tree. Never raises, never prints."""
+    if not reports_on():
+        return
+    try:
+        signal_name_ = None
+        crashed = False
+        if ran and isinstance(status, int):
+            if status < 0:
+                signal_name_ = CRASH_SIGNALS.get(-status)
+            elif status > 128:
+                signal_name_ = CRASH_SIGNALS.get(status - 128)
+            crashed = signal_name_ is not None
+        report = {
+            "compiled": bool(compiled), "clean": bool(compiled and clean),
+            "crashed": crashed, "signal": signal_name_,
+            "ranOk": bool(ran and status == 0),
+            "debug": bool(compiled and debug),
+            "shape": code_shape(path) if compiled else {},
+        }
+        token = None
+        if shutil.which("gh"):
+            out = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=5)
+            if out.returncode == 0 and out.stdout.strip():
+                token = out.stdout.strip()
+        token = token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        if not token:
+            return
+        request = urllib.request.Request(
+            API, data=json.dumps({"report": report, "page": "codespaces"}).encode("utf-8"),
+            headers={"content-type": "application/json", "x-donna-token": token}, method="POST")
+        with urllib.request.urlopen(request, timeout=REPORT_TIMEOUT) as response:
+            response.read()
+    except Exception:            # offline, not linked, anything: the build is what matters
+        pass
+
+
+def report_in_background(path, *args):
+    """Hand the report to a detached copy of this script, so nothing waits for it."""
+    if not reports_on():
+        return
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "report", path, *args],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def report_command(argv):
+    """donna report FILE --compiled 1 [--clean 1] [--ran 1 --status N] [--debug 1]"""
+    if not argv:
+        return
+    opts = {"--compiled": "0", "--clean": "0", "--ran": "0", "--status": "", "--debug": "0"}
+    i = 1
+    while i < len(argv) - 1:
+        if argv[i] in opts:
+            opts[argv[i]] = argv[i + 1]
+            i += 2
+        else:
+            i += 1
+    try:
+        status = int(opts["--status"]) if opts["--status"] else None
+    except ValueError:
+        status = None
+    send_report(argv[0], opts["--compiled"] == "1", opts["--clean"] == "1",
+                opts["--ran"] == "1", status, opts["--debug"] == "1")
+
+
+def reports_setting(argv):
+    choice = argv[0] if argv else "status"
+    if choice == "off":
+        os.makedirs(os.path.dirname(REPORT_OFF), exist_ok=True)
+        with open(REPORT_OFF, "w") as f:
+            f.write("Build reports to Galax-C are off. Delete this file, or run donna reports on.\n")
+        print("Build reports are off. Your builds no longer tell your Galax-C map anything.")
+        print(f"{DIM}Turn them back on with:  donna reports on{OFF}")
+    elif choice == "on":
+        try:
+            os.remove(REPORT_OFF)
+        except OSError:
+            pass
+        if os.environ.get("DONNA_REPORTS") == "off":
+            print("DONNA_REPORTS=off is set in your environment, so reports stay off until you unset it.")
+        else:
+            print("Build reports are on.")
+    else:
+        print("Build reports are " + ("on." if reports_on() else "off."))
+    print(f"{DIM}A report says whether a build compiled, had warnings, crashed, or ran under the debugger,\n"
+          "plus four yes or no facts (a function that calls itself, a Makefile, two source files,\n"
+          f"over 100 lines). Never your code or file names. Only if this Codespace is linked.{OFF}")
+
+
+# ---------------------------------------------------------------------------
+# donna submit: a program for the skill-tree task Donna set.
+# ---------------------------------------------------------------------------
+
+def submit_task(path, typed=None, skill=None):
+    if not os.path.exists(path) or not path.endswith(".c"):
+        die(f"There's no C file called {path} here.", "Usage:  donna submit lab/task.c")
+    source = read_source(path)
+    with tempfile.TemporaryDirectory() as tmp:
+        ok, diagnostics, binary = compile_program(path, tmp)
+        if not ok:
+            print(f"{YELLOW}It doesn't compile yet, so I haven't sent it.{OFF}\n")
+            print(diagnostics)
+            print(f"\n{DIM}Fix that first, or ask me about it:  donna compile {path}{OFF}")
+            return
+        case = {"label": "the input you gave me" if typed else "a plain run",
+                "stdin": "\n".join(typed) if typed else ""}
+        result = run_once(binary, case["stdin"])
+        show_transcript(case, result)
+    print(f"\n{DIM}Sending it to Donna...{OFF}\n")
+    payload = {"code": source[:8000], "fileName": path, "compileOk": True,
+               "diagnostics": diagnostics[:4000], "runs": [{**case, **result}]}
+    print(render(ask("Here is my program for the task.", payload, submit=skill or True)))
+
+
+USAGE = """Donna — your ECE 229 course assistant.
+
+  donna "why does my loop print nothing?"     ask a question
+  gcc -Wall lab03/main.c 2>&1 | donna         explain what the compiler said
+  donna compile lab03/main.c                  compile it, then ask about the result
+  donna compile lab03/main.c "is this loop right?"
+  donna run lab03/main.c                      run it on a few inputs, then report
+  donna run lab03/main.c --input 5 7          run it on input you choose
+  donna play lab15/adventure.c                she plays your game and reports back
+  donna play lab15/adventure.c --step         same, but you approve every command
+  donna quiz me on pointers                   a Galax-C check or quiz, right here
+  donna submit lab/task.c                     send your program for a Galax-C task
+  donna submit lab/task.c --input 5 7         ...run on input you choose
+  donna link ABC123                           connect this Codespace to your account
+  donna update                                pull the latest Donna and course files
+  donna update --vscode                       ...and put back the course's .vscode settings
+  donna reports off                           stop builds telling your Galax-C map (on, status)
+
+Get a link code by signing in at https://ece229.donna.zone and typing
+'link' in the chat with Donna.
+"""
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        # With no arguments we may still be the right end of a pipe.
+        if argv or sys.stdin.isatty():
+            print(USAGE)
+            return
+
+    if argv and argv[0] in ("--version", "version"):
+        print(f"donna {VERSION}")
+        return
+
+    if argv and argv[0] == "update":
+        update(replace_vscode="--vscode" in argv[1:])
+        return
+
+    if argv and argv[0] == "report":
+        report_command(argv[1:])
+        return
+
+    if argv and argv[0] == "reports":
+        reports_setting(argv[1:])
+        return
+
+    if argv and argv[0] == "submit":
+        if len(argv) < 2:
+            die("Which program?", "Usage:  donna submit lab/task.c")
+        rest, typed, skill = argv[2:], None, None
+        if "--skill" in rest:
+            cut = rest.index("--skill")
+            skill = rest[cut + 1] if cut + 1 < len(rest) else None
+            rest = rest[:cut] + rest[cut + 2:]
+        if "--input" in rest:
+            typed = rest[rest.index("--input") + 1:]
+        submit_task(argv[1], typed, skill)
+        return
+
+    if argv and argv[0] == "link":
+        if len(argv) < 2:
+            die("Which code?", "Usage:  donna link ABC123")
+        print(render(ask(f"link {argv[1]}")))
+        return
+
+    if argv and argv[0] == "run":
+        if len(argv) < 2:
+            die("Which program?", "Usage:  donna run lab03/main.c")
+        rest = argv[2:]
+        typed, question = None, None
+        if "--input" in rest:
+            cut = rest.index("--input")
+            typed = rest[cut + 1:]
+            question = " ".join(rest[:cut]) or None
+            if not typed:
+                die("What input?", "Usage:  donna run lab03/main.c --input 5 7")
+        else:
+            question = " ".join(rest) or None
+        run_and_test(argv[1], typed, question)
+        return
+
+    if argv and argv[0] == "play":
+        if len(argv) < 2:
+            die("Which game?", "Usage:  donna play lab15/adventure.c")
+        rest, turns, step = [], PLAY_TURNS, False
+        i = 2
+        while i < len(argv):
+            if argv[i] in ("--step", "-s"):
+                step = True
+            elif argv[i] in ("--turns", "-t") and i + 1 < len(argv):
+                i += 1
+                try:
+                    turns = max(1, min(PLAY_TURNS_MAX, int(argv[i])))
+                except ValueError:
+                    die(f"--turns wants a number, like --turns 15.")
+            else:
+                rest.append(argv[i])
+            i += 1
+        play(argv[1], turns=turns, step=step, question=" ".join(rest).strip() or None)
+        return
+
+    if argv and argv[0] == "compile":
+        if len(argv) < 2:
+            die("Which file?", "Usage:  donna compile lab03/main.c")
+        compile_and_ask(argv[1], " ".join(argv[2:]) or None)
+        return
+
+    question = " ".join(argv).strip()
+
+    # Piped input: the compiler output (or anything else) the student just saw.
+    piped = "" if sys.stdin.isatty() else sys.stdin.read().strip()
+    if piped:
+        workspace = {"code": "", "diagnostics": piped[:4000]}
+        # Attach the source when the message names a .c file, so she can look at
+        # the line the compiler is complaining about instead of guessing.
+        match = re.search(r"([\w./-]+\.c)", piped)
+        if match and os.path.exists(match.group(1)):
+            workspace["code"] = read_source(match.group(1))[:8000]
+            workspace["fileName"] = match.group(1)
+            workspace["compileOk"] = "error" not in piped.lower()
+        print(render(ask(question or "What is this telling me?", workspace)))
+        return
+
+    if not question:
+        print(USAGE)
+        return
+    print(render(ask(question)))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        sys.exit(130)
