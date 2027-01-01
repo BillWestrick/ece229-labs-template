@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# What "Debug a make project" (.vscode/launch.json) runs before the debugger
+# starts. You can run it too:
+#
+#     tools/make-debug lab09            run make in lab09/, then pick its program
+#     tools/make-debug lab09 solve.c    ...preferring solve.exe if make built one
+#
+# It runs plain "make" in the folder, exactly as you would in the terminal, so
+# your Makefile decides how everything is built. Then it finds the program make
+# built there and points the link .debug.exe at it; the debugger starts that.
+#
+# Which program, when make built more than one (canvas/ builds two):
+#   1. the one named after the open file (asteroids.c -> asteroids.exe), or
+#   2. the one make built or changed most recently.
+#
+# The program needs -g in your Makefile's CFLAGS for the debugger to show your
+# code. This script warns you if it's missing.
+#
+# If you have linked this Codespace to your course account (donna link), it
+# tells your skill tree how the build went, the same as tools/build does.
+
+set -u
+
+dir=${1:-.}
+open_file=${2:-}
+
+if [ ! -d "$dir" ]; then
+  echo "make-debug: there's no folder $dir" >&2
+  exit 2
+fi
+cd -- "$dir" || exit 2
+
+makefile=""
+for name in GNUmakefile makefile Makefile; do
+  if [ -f "$name" ]; then
+    makefile=$name
+    break
+  fi
+done
+if [ -z "$makefile" ]; then
+  echo "There's no Makefile in $(pwd)." >&2
+  echo "\"Debug a make project\" is for programs built with make. For a single .c file," >&2
+  echo "choose \"Debug the open file\" in Run and Debug, or use the Run button's Debug." >&2
+  exit 2
+fi
+
+here=$(dirname -- "$(readlink -f -- "$0")")
+link=".debug.exe"
+# An old link would let "Debug Anyway" start last time's program after a failed build.
+rm -f -- "$link"
+
+report() {
+  [ -n "$open_file" ] || return 0
+  [ "${DONNA_REPORTS:-on}" = off ] && return 0
+  [ -f "$HOME/.donna/no-reports" ] && return 0
+  [ -f "$here/donna" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  case "$open_file" in
+    *.c) ;;
+    *) return 0 ;;
+  esac
+  [ -f "$open_file" ] || return 0
+  if command -v setsid >/dev/null 2>&1; then
+    ( setsid python3 "$here/donna" report "$open_file" "$@" </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+  else
+    ( nohup python3 "$here/donna" report "$open_file" "$@" </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+  fi
+  return 0
+}
+
+# make's messages still go to the terminal (the Problems panel reads them
+# there); a copy says whether there were any warnings.
+said=$(mktemp 2>/dev/null || echo "/tmp/donna-make.$$")
+echo "make   (in $(pwd))"
+make 2>&1 | tee "$said"
+status=${PIPESTATUS[0]}
+clean=0
+[ "$status" -eq 0 ] && ! grep -q 'warning:' "$said" && clean=1
+rm -f -- "$said"
+if [ "$status" -ne 0 ]; then
+  report --compiled 0
+  echo "" >&2
+  echo "make failed, so there is nothing new to debug. Fix the first error above and press F5 again." >&2
+  exit "$status"
+fi
+
+# Programs here: regular files (not links), executable, and ELF executables
+# (byte 16 of the header is 2 or 3), so .o files and scripts don't count.
+is_program() {
+  [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ] || return 1
+  local head
+  head=$(od -An -tx1 -N17 -- "$1" 2>/dev/null | tr -d ' \n')
+  case "$head" in
+    7f454c46????????????????????????02 | 7f454c46????????????????????????03) return 0 ;;
+  esac
+  return 1
+}
+
+programs=()
+for f in *; do
+  if is_program "$f"; then
+    programs+=("$f")
+  fi
+done
+
+if [ ${#programs[@]} -eq 0 ]; then
+  echo "" >&2
+  echo "make finished, but there's no program in $(pwd)." >&2
+  echo "Check the Makefile's first rule: it should build a program in this folder (gcc ... -o name.exe)." >&2
+  exit 1
+fi
+
+pick=""
+base=$(basename -- "${open_file%.c}")
+if [ ${#programs[@]} -eq 1 ]; then
+  pick=${programs[0]}
+else
+  for f in "${programs[@]}"; do
+    if [ -n "$open_file" ] && { [ "$f" = "$base.exe" ] || [ "$f" = "$base" ]; }; then
+      pick=$f
+    fi
+  done
+  if [ -z "$pick" ]; then
+    pick=$(ls -t -- "${programs[@]}" | head -n 1)
+  fi
+fi
+
+ln -s -- "$pick" "$link"
+
+echo ""
+echo "Debugging ./$pick"
+if [ ${#programs[@]} -gt 1 ]; then
+  echo "  (make built ${#programs[@]} programs here: ${programs[*]}."
+  echo "   To debug another one, open its .c file and start this again.)"
+fi
+if command -v readelf >/dev/null 2>&1 && ! readelf -S -- "$pick" 2>/dev/null | grep -q '\.debug_info'; then
+  echo ""
+  echo "Warning: ./$pick was built without -g, so the debugger can't show your code"
+  echo "or stop at your breakpoints. Add -g to CFLAGS in $makefile, then run"
+  echo "make clean and press F5 again."
+fi
+
+report --compiled 1 --clean "$clean" --debug 1
+exit 0

@@ -1,0 +1,11 @@
+# Compiled programs. Ctrl+Shift+B and the build-and-run task name them *.exe,
+# so they are easy to spot and never get committed by accident. So do the
+# debugger (F5) and the canvas demo's Makefile.
+*.exe
+*.out
+*.o
+a.out
+
+# Editor / OS noise
+.DS_Store
+*.swp

@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# canvas-gcc: gcc for programs that use the canvas kit. Works in any folder.
+#
+#     canvas-gcc -Wall mygame.c -o mygame.exe
+#
+# It runs gcc with everything you typed, and adds what a canvas program needs:
+#
+#     -I<kit>          so #include "canvas.h" is found
+#     <kit>/canvas.c   the library itself, compiled along with your program
+#     SDL2 flags       the graphics library canvas.c is built on, plus -lm
+#
+# It prints the whole gcc line before running it, so you can see what it did.
+#
+# <kit> is your program's own folder if you copied canvas.c and canvas.h there,
+# and otherwise the canvas/ folder at the top of this workspace.
+
+set -u
+
+if [ $# -eq 0 ]; then
+  echo "usage: canvas-gcc [gcc options] yourprogram.c -o yourprogram.exe" >&2
+  exit 2
+fi
+
+# The first .c file on the line says which folder "your program's folder" is.
+# If canvas.c is already on the line, don't add it a second time.
+src_dir=""
+has_kit=0
+for arg in "$@"; do
+  case "$arg" in
+    canvas.c | */canvas.c) has_kit=1 ;;
+    *.c) [ -z "$src_dir" ] && src_dir=$(dirname -- "$arg") ;;
+  esac
+done
+src_dir=${src_dir:-.}
+
+here=$(dirname -- "$(readlink -f -- "$0")")
+kit=""
+for dir in "$src_dir" "$here/../canvas"; do
+  if [ -f "$dir/canvas.c" ] && [ -f "$dir/canvas.h" ]; then
+    kit=$(realpath --relative-to=. -- "$dir")
+    break
+  fi
+done
+if [ -z "$kit" ]; then
+  echo "canvas-gcc: I can't find canvas.c and canvas.h. They belong in the" >&2
+  echo "canvas/ folder at the top of your workspace." >&2
+  exit 1
+fi
+
+if ! command -v sdl2-config >/dev/null 2>&1; then
+  echo "canvas-gcc: SDL2 isn't installed. Install it with:" >&2
+  echo "    sudo apt-get update && sudo apt-get install -y libsdl2-dev libsdl2-image-dev" >&2
+  exit 1
+fi
+
+line=(gcc "$@" "-I$kit" $(sdl2-config --cflags))
+if [ "$has_kit" -eq 0 ]; then
+  if [ "$kit" = . ]; then line+=(canvas.c); else line+=("$kit/canvas.c"); fi
+fi
+line+=($(sdl2-config --libs) -lSDL2_image -lm)
+
+echo "${line[*]}"
+exec "${line[@]}"

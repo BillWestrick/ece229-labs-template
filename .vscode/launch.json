@@ -1,0 +1,81 @@
+{
+  // Press F5 to debug the file you're editing. It is built with the course's flags
+  // plus -g, then started under gdb. It runs until it reaches a breakpoint, so
+  // set one first: click just left of a line number (a red dot appears).
+  //
+  //   F10  step over a line        F11  step into a function
+  //   F5   run to the next breakpoint
+  //
+  // Hover over a variable to see its value, or look in VARIABLES on the left.
+  // Your program's input and output are in the terminal panel at the bottom.
+  // Graphics programs (#include "canvas.h") debug the same way; their window
+  // is on the desktop tab.
+  //
+  // The other choices are in the list at the top of the Run and Debug view:
+  //   "Debug the open file, with arguments" asks for the command-line arguments
+  //     (what you'd type after ./prog), for programs that use argc and argv.
+  //   "Debug a make project" runs make in the open file's folder and debugs the
+  //     program it built: a program made of several .c files, like the maze in
+  //     Lecture 9, or canvas/. Its Makefile needs -g in CFLAGS.
+  // F5 starts whichever one you picked last.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug the open file",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${fileDirname}/${fileBasenameNoExtension}.exe",
+      "args": [],
+      "cwd": "${fileDirname}",
+      "externalConsole": false,
+      "MIMode": "gdb",
+      "miDebuggerPath": "/usr/bin/gdb",
+      "preLaunchTask": "build for debugging",
+      "setupCommands": [
+        { "description": "Readable structs and strings", "text": "-enable-pretty-printing", "ignoreFailures": true }
+      ]
+    },
+    {
+      "name": "Debug the open file, with arguments",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${fileDirname}/${fileBasenameNoExtension}.exe",
+      // The arguments go to gdb's "set args", which reads them the way the shell
+      // would: twocities.txt 5 is two arguments, "a b" is one, < in.txt is input.
+      "args": [],
+      "cwd": "${fileDirname}",
+      "externalConsole": false,
+      "MIMode": "gdb",
+      "miDebuggerPath": "/usr/bin/gdb",
+      "preLaunchTask": "build for debugging",
+      "setupCommands": [
+        { "description": "Readable structs and strings", "text": "-enable-pretty-printing", "ignoreFailures": true },
+        { "description": "The program's arguments", "text": "set args ${input:programArguments}" }
+      ]
+    },
+    {
+      "name": "Debug a make project",
+      "type": "cppdbg",
+      "request": "launch",
+      // tools/make-debug points this link at the program make built.
+      "program": "${fileDirname}/.debug.exe",
+      "args": [],
+      "cwd": "${fileDirname}",
+      "externalConsole": false,
+      "MIMode": "gdb",
+      "miDebuggerPath": "/usr/bin/gdb",
+      "preLaunchTask": "make for debugging",
+      "setupCommands": [
+        { "description": "Readable structs and strings", "text": "-enable-pretty-printing", "ignoreFailures": true }
+      ]
+    }
+  ],
+  "inputs": [
+    {
+      "id": "programArguments",
+      "type": "promptString",
+      "description": "Arguments for the program, as you'd type them after ./prog (for example: twocities.txt). File names are from the program's folder.",
+      "default": ""
+    }
+  ]
+}
